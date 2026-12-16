@@ -36,6 +36,7 @@ jobs:
         run: python noticias_honduras.py
 
       - name: Guardar estado (evitar noticias repetidas)
+        if: always()   # guardar también lo enviado antes de una falla
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

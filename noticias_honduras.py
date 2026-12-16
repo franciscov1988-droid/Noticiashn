@@ -251,7 +251,11 @@ def recolectar():
 # --------------------------------------------------------------------------
 
 def construir_mensajes(noticias_por_fuente, momento):
-    """Arma uno o varios mensajes (respetando el límite de Telegram)."""
+    """Arma uno o varios mensajes (respetando el límite de Telegram).
+
+    Devuelve una lista de pares (texto, ids) para poder recordar como
+    enviadas solo las noticias de los mensajes que sí salieron.
+    """
     encabezado = (
         f"{saludo(momento)}, Paco\n"
         f"📰 <b>Resumen de noticias — Honduras</b>\n"
@@ -259,17 +263,19 @@ def construir_mensajes(noticias_por_fuente, momento):
         f"{'━' * 16}\n"
     )
 
-    bloques = []
+    bloques = []   # [(texto_del_bloque, [ids])]
     total = 0
     for fuente, items in noticias_por_fuente.items():
         if not items:
             continue
         lineas = [f"\n🔹 <b>{html.escape(fuente)}</b>"]
+        ids = []
         for it in items:
             titulo = html.escape(it["titulo"])
             lineas.append(f"• <a href=\"{html.escape(it['link'])}\">{titulo}</a>")
+            ids.append(it["id"])
             total += 1
-        bloques.append("\n".join(lineas))
+        bloques.append(("\n".join(lineas), ids))
 
     if total == 0:
         return []
@@ -281,25 +287,28 @@ def construir_mensajes(noticias_por_fuente, momento):
 
     # Ensamblar respetando el límite; el encabezado va en el primer mensaje.
     mensajes = []
-    actual = encabezado
-    for bloque in bloques:
+    actual, ids_actual = encabezado, []
+    for bloque, ids in bloques:
         if len(actual) + len(bloque) + 2 > TELEGRAM_LIMIT:
-            mensajes.append(actual.rstrip())
-            actual = ""  # continuaciones sin repetir encabezado
+            mensajes.append((actual.rstrip(), ids_actual))
+            actual, ids_actual = "", []  # continuaciones sin repetir encabezado
         actual += bloque + "\n"
+        ids_actual = ids_actual + ids
 
     # Añadir el pie al último mensaje (o crear uno nuevo si no cabe).
     if len(actual) + len(pie) > TELEGRAM_LIMIT:
-        mensajes.append(actual.rstrip())
-        actual = pie
+        mensajes.append((actual.rstrip(), ids_actual))
+        actual, ids_actual = pie, []
     else:
         actual += pie
-    mensajes.append(actual.rstrip())
+    mensajes.append((actual.rstrip(), ids_actual))
 
     return mensajes
 
 
-def enviar_telegram(token, chat_id, texto):
+def enviar_telegram(token, chat_id, texto, intentos=4):
+    """Envía un mensaje. Reintenta si Telegram corta la conexión, tarda
+    demasiado, responde 429 (demasiadas solicitudes) o un error 5xx."""
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
         "chat_id": chat_id,
@@ -307,11 +316,32 @@ def enviar_telegram(token, chat_id, texto):
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
-    r = requests.post(url, data=payload, timeout=30)
-    if r.status_code != 200:
+    for intento in range(1, intentos + 1):
+        espera = 5 * intento
+        try:
+            r = requests.post(url, data=payload, timeout=30)
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as e:
+            if intento == intentos:
+                raise
+            print(f"   ! intento {intento}/{intentos}: sin conexión con Telegram ({e.__class__.__name__}); reintento en {espera} s")
+            time.sleep(espera)
+            continue
+
+        if r.status_code == 200:
+            return r.json()
+
         print(f"   ! Telegram respondió {r.status_code}: {r.text[:300]}")
-    r.raise_for_status()
-    return r.json()
+        reintentable = r.status_code == 429 or r.status_code >= 500
+        if not reintentable or intento == intentos:
+            r.raise_for_status()
+        if r.status_code == 429:
+            try:
+                espera = max(espera, int(r.json()["parameters"]["retry_after"]) + 1)
+            except (ValueError, KeyError, TypeError):
+                pass
+        print(f"   ! reintento {intento + 1}/{intentos} en {espera} s")
+        time.sleep(espera)
 
 
 # --------------------------------------------------------------------------
@@ -352,13 +382,22 @@ def main():
 
     mensajes = construir_mensajes(nuevas_por_fuente, momento)
     print(f"Enviando {len(mensajes)} mensaje(s) a Telegram...")
-    for i, m in enumerate(mensajes, 1):
-        enviar_telegram(token, chat_id, m)
+    enviadas = list(ya_enviadas)
+    for i, (m, ids) in enumerate(mensajes, 1):
+        try:
+            enviar_telegram(token, chat_id, m)
+        except Exception as e:
+            # Guardar lo que sí salió, para no repetirlo en la próxima corrida.
+            guardar_estado(enviadas)
+            print(f"ERROR: no se pudo enviar el mensaje {i}/{len(mensajes)}: {e}")
+            print("Las noticias no enviadas saldrán en la próxima corrida.")
+            sys.exit(1)
+        enviadas.extend(ids)
         print(f"   Mensaje {i}/{len(mensajes)} enviado.")
         time.sleep(1)
 
     # Registrar como enviadas y guardar estado.
-    guardar_estado(ya_enviadas + ids_nuevos)
+    guardar_estado(enviadas)
     print("Listo.")
 
 
